@@ -12,8 +12,8 @@ from fsm import FSM, Event, State, IllegalTransition
 from framing import FramingError
 from protocol import (
     ProtocolError, validate_incoming, build,
-    CONNECT, MOVE, REMATCH, ERROR, CLOSE, FORFEIT,
-    UNEXPECTED_MESSAGE, OUT_OF_TURN, TIMED_OUT,
+    CONNECT, MOVE, REMATCH, ERROR, CLOSE, FORFEIT, PING, PONG, LEAVE,
+    UNEXPECTED_MESSAGE, OUT_OF_TURN, TIMED_OUT, GAME_PAUSED, RECLAIM_PENDING,
 )
 from session import GameSession
 
@@ -23,13 +23,21 @@ TURN_TIMEOUT = 60.0             # seconds per turn (and for answering "Play agai
 SELECT_INTERVAL = 0.5
 LISTEN_BACKLOG = 8
 SHUTDOWN_FLUSH_SECONDS = 1.0
+GRACE_PERIOD = 60.0             # seconds a dropped player's seat is held for a reconnect; --grace overrides
+HEARTBEAT_INTERVAL = 5.0        # seconds between PINGs to each connection; --heartbeat overrides
+LIVENESS_TIMEOUT = 15.0         # silence (no bytes at all) before a connection is declared dead; --liveness overrides
 
 
 class Server:
-    def __init__(self, host: str, port: int, turn_timeout: float = TURN_TIMEOUT) -> None:
+    def __init__(self, host: str, port: int, turn_timeout: float = TURN_TIMEOUT,
+                 grace: float = GRACE_PERIOD, heartbeat: float = HEARTBEAT_INTERVAL,
+                 liveness: float = LIVENESS_TIMEOUT) -> None:
         self.host = host
         self.port = port
         self.turn_timeout = turn_timeout
+        self.grace = grace
+        self.heartbeat = heartbeat
+        self.liveness = liveness
         self.sel = selectors.DefaultSelector()
         self.listener: socket.socket | None = None
         self.waiting: deque[Connection] = deque()
@@ -40,6 +48,8 @@ class Server:
         self._deadline_key: tuple | None = None
         # connections to drop once the current event chain finishes (never drop mid-transition)
         self.pending_drops: list[Connection] = []
+        # player_id -> new connection whose old seat still looks alive (half-open); attached once it is dropped
+        self.reclaiming: dict[str, Connection] = {}
 
     # --- setup ---
 
@@ -77,6 +87,7 @@ class Server:
                     self._service(key.data, mask)
                 self._process_pending_drops()
             self._check_turn_timeout()
+            self._check_liveness()
         self._shutdown()
 
     def stop(self, *_) -> None:
@@ -115,7 +126,11 @@ class Server:
         if st is State.STATE_UPDATE:
             return Event.GAME_OVER if s.outcome else Event.STATE_SENT
         if st is State.CLIENT_DISCONNECT:
-            return Event.BOTH_DROPPED if len(s.dropped) >= 2 else Event.FORFEIT_DECIDED
+            if len(s.dropped) >= 2:
+                return Event.BOTH_DROPPED
+            if s.forfeit_now or self.grace <= 0:
+                return Event.FORFEIT_DECIDED
+            return None             # paused: wait for PLAYER_RECONNECTED or the grace deadline
         if st is State.GAME_RESULT:
             if s.outcome == FORFEIT or False in s.rematch_votes.values():
                 return Event.RESULT_SENT
@@ -139,6 +154,34 @@ class Server:
         self.sel.register(sock, selectors.EVENT_READ, data=conn)
         log.info("accepted connection from %s:%d", *addr[:2])
 
+    def _join_queue(self, conn: Connection) -> None:
+        """Put a client that sent CONNECT into matchmaking (or hold it for the next match)."""
+        if self.fsm.can(Event.PLAYER_JOINED):
+            self._fire(Event.PLAYER_JOINED, conn=conn)
+        else:
+            # a game is running: hold this client for the next match instead of breaking the FSM
+            self.waiting.append(conn)
+
+    def _try_resume(self, conn: Connection) -> bool:
+        """Attach conn to the paused session if its player_id matches a dropped seat. Diagram steps 3-5."""
+        s = self.session
+        if s is None or self.fsm.state is not State.CLIENT_DISCONNECT:
+            return False
+        slot = s.dropped_slot(conn.player_id)
+        if slot is None:
+            return False
+        log.info("%s reconnected from %s:%d, resuming session", conn.player_id, *conn.addr[:2])
+        self._fire(Event.PLAYER_RECONNECTED, conn=conn, slot=slot)
+        return True
+
+    def _release_reclaimer(self, player_id: Optional[str]) -> None:
+        """The seat a held client was waiting for is now free (or gone): resume it, or queue it as a new player."""
+        held = self.reclaiming.pop(player_id, None)
+        if held is None or held.closed:
+            return
+        if not self._try_resume(held):
+            self._join_queue(held)
+
     def enqueue_player(self, conn: Connection = None, **data) -> None:
         """FSM action for PLAYER_JOINED. Adds conn to the waiting queue."""
         self.waiting.append(conn)
@@ -159,6 +202,11 @@ class Server:
         self.session = None
         self.turn_deadline = None
         self.fsm.actions = self._build_actions()
+        # clients waiting to reclaim a seat in this session become ordinary waiting players
+        for pid, held in list(self.reclaiming.items()):
+            if not held.closed:
+                self.waiting.append(held)
+        self.reclaiming.clear()
 
     # --- read and dispatch ---
 
@@ -199,15 +247,38 @@ class Server:
                 if conn.player_id is not None:
                     raise IllegalTransition("already connected")
                 conn.player_id = msg["player_id"]
-                if self.fsm.can(Event.PLAYER_JOINED):
-                    self._fire(Event.PLAYER_JOINED, conn=conn)
-                else:
-                    # a game is running: hold this client for the next match instead of breaking the FSM
-                    self.waiting.append(conn)
+                if self._try_resume(conn):
+                    return
+                s = self.session
+                if (s is not None and self.fsm.state is not State.GAME_RESULT
+                        and s.has_live_player(conn.player_id)):
+                    # the old socket has not been declared dead yet (half-open after a silent drop)
+                    if conn.player_id in self.reclaiming:
+                        conn.player_id = None
+                        raise IllegalTransition("player_id already waiting to reclaim its seat")
+                    self.reclaiming[conn.player_id] = conn
+                    self._send(conn, build(ERROR, code=RECLAIM_PENDING, message=(
+                        f"{conn.player_id} still has a live connection in a game. You will be reattached "
+                        f"if it is declared dropped (no traffic for {self.liveness:g}s).")))
+                    return
+                self._join_queue(conn)
             elif mtype == MOVE:
                 if not in_game:
                     raise IllegalTransition("not in an active game")
+                if self.fsm.state is State.CLIENT_DISCONNECT:
+                    if conn is self.session.current():
+                        self.session.reprompt = True        # re-send YOUR_TURN when the opponent returns
+                    self._send(conn, build(ERROR, code=GAME_PAUSED,
+                                           message="Game paused: waiting for your opponent to reconnect"))
+                    return
                 self._fire(Event.MOVE_RECEIVED, conn=conn, col=msg["col"])
+            elif mtype == PONG:
+                pass                    # Connection.read() already refreshed last_seen
+            elif mtype == LEAVE:
+                if in_game:
+                    self.session.forfeit_now = True     # intentional quit: no reconnect grace
+                log.info("%s left the game", conn.player_id)
+                self.pending_drops.append(conn)
             elif mtype == REMATCH:
                 if not in_game or self.fsm.state is not State.GAME_RESULT:
                     raise IllegalTransition("no game result to answer")
@@ -235,7 +306,12 @@ class Server:
                 log.info("turn timeout for %s", slow.player_id)
                 self._send(slow, build(ERROR, code=TIMED_OUT,
                                        message=f"No move within {self.turn_timeout:g}s, you forfeit"))
+                s.forfeit_now = True            # present but idle: forfeit now, no reconnect grace
                 self._fire(Event.PLAYER_DROPPED, conn=slow)
+            elif self.fsm.state is State.CLIENT_DISCONNECT:
+                log.info("reconnect grace of %gs expired, forfeiting", self.grace)
+                s.forfeit_now = True
+                self._advance()
             elif self.fsm.state is State.GAME_RESULT:
                 for i in range(2):
                     s.rematch_votes.setdefault(i, False)
@@ -245,20 +321,42 @@ class Server:
         self._process_pending_drops()
 
     def _update_deadline(self) -> None:
-        """Start a fresh deadline whenever a new turn (or a new result prompt) begins.
+        """Start a fresh deadline whenever a new turn, result prompt, or reconnect grace window begins.
 
         ERROR -> PLAYER_TURN re-prompts keep the same key, so invalid moves cannot extend the clock.
+        CLIENT_DISCONNECT -> PLAYER_TURN (resume) changes the key, so the returning player gets a fresh turn.
         """
         s = self.session
         st = self.fsm.state
-        if s is None or st not in (State.PLAYER_TURN, State.GAME_RESULT):
+        if s is None or st not in (State.PLAYER_TURN, State.GAME_RESULT, State.CLIENT_DISCONNECT):
             self.turn_deadline = None
             self._deadline_key = None
             return
         key = (id(s), st, s.turn, s.moves)
         if key != self._deadline_key:
             self._deadline_key = key
-            self.turn_deadline = time.monotonic() + self.turn_timeout
+            limit = self.grace if st is State.CLIENT_DISCONNECT else self.turn_timeout
+            self.turn_deadline = time.monotonic() + limit
+
+    def _check_liveness(self) -> None:
+        """Heartbeat: PING every connection each `heartbeat` seconds; drop any silent for `liveness` seconds.
+
+        This is what detects a half-open TCP connection (pulled cable, Wi-Fi loss), where no FIN or RST arrives.
+        """
+        now = time.monotonic()
+        for key in list(self.sel.get_map().values()):
+            conn = key.data
+            if conn is None or conn.closed or conn.close_after_flush:
+                continue
+            if now - conn.last_seen > self.liveness:
+                log.info("no traffic from %s:%d (%s) for %.1fs, declaring it dropped",
+                         *conn.addr[:2], conn.player_id, now - conn.last_seen)
+                if conn not in self.pending_drops:
+                    self.pending_drops.append(conn)
+            elif now - conn.last_ping >= self.heartbeat:
+                conn.last_ping = now
+                self._send(conn, build(PING))
+        self._process_pending_drops()
 
     # --- write path (non-blocking: queue now, flush when the selector says writable) ---
 
@@ -306,19 +404,28 @@ class Server:
             self._drop(self.pending_drops.pop())
 
     def _drop(self, conn: Connection) -> None:
-        """Unregister, close, and fire PLAYER_DROPPED (BOTH_DROPPED/forfeit follow via _next_event)."""
+        """Unregister, close, and fire PLAYER_DROPPED.
+
+        In a game this pauses it in CLIENT_DISCONNECT for the reconnect grace window (or forfeits at once
+        if forfeit_now is set). A client held in `reclaiming` for this seat is attached right away.
+        """
         if conn.closed:
             return
         self._unregister(conn)
         conn.close()
+        if self.reclaiming.get(conn.player_id) is conn:
+            del self.reclaiming[conn.player_id]
+            return
         if conn in self.waiting:
             self.waiting.remove(conn)
             return
         if self.session is not None and conn in self.session.players:
+            log.info("%s (%s:%d) dropped", conn.player_id, *conn.addr[:2])
             try:
                 self._fire(Event.PLAYER_DROPPED, conn=conn)
             except IllegalTransition as exc:
                 log.warning("drop of %s ignored: %s", conn.addr, exc)
+            self._release_reclaimer(conn.player_id)
 
     def _shutdown(self) -> None:
         """Send CLOSE to open connections, flush briefly, close all sockets."""
@@ -354,6 +461,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("-p", "--port", type=int, required=True, help="Port to listen on")
     parser.add_argument("--turn-timeout", type=float, default=TURN_TIMEOUT,
                         help="Seconds a player has per turn and to answer Play again? (default 60)")
+    parser.add_argument("--grace", type=float, default=GRACE_PERIOD,
+                        help="Seconds a dropped player's seat is held for a reconnect; 0 = forfeit at once (default 60)")
+    parser.add_argument("--heartbeat", type=float, default=HEARTBEAT_INTERVAL,
+                        help="Seconds between PING liveness probes (default 5)")
+    parser.add_argument("--liveness", type=float, default=LIVENESS_TIMEOUT,
+                        help="Seconds of silence before a connection is declared dropped (default 15)")
     parser.add_argument("--log-level", default="INFO")
     return parser.parse_args(argv)
 
@@ -361,8 +474,11 @@ def parse_args(argv=None) -> argparse.Namespace:
 def main(argv=None) -> None:
     args = parse_args(argv)
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(name)s %(message)s")
-    server = Server(args.host, args.port, turn_timeout=args.turn_timeout)
+    server = Server(args.host, args.port, turn_timeout=args.turn_timeout,
+                    grace=args.grace, heartbeat=args.heartbeat, liveness=args.liveness)
     signal.signal(signal.SIGINT, server.stop)
+    if hasattr(signal, "SIGBREAK"):          # Windows: CTRL_BREAK_EVENT (used by the tests) also stops cleanly
+        signal.signal(signal.SIGBREAK, server.stop)
     server.run()
 
 

@@ -4,7 +4,7 @@ from typing import Any, Callable, Optional
 from board import create_board, drop_disc, check_winner, is_full, column_has_space
 from connection import Connection
 from protocol import (
-    build, WELCOME, YOUR_TURN, STATE, ERROR, RESULT,
+    build, WELCOME, YOUR_TURN, STATE, ERROR, RESULT, STATE_RESUME,
     OUT_OF_TURN, COLUMN_FULL, WIN, DRAW, FORFEIT,
 )
 
@@ -36,6 +36,8 @@ class GameSession:
     wins: list[int] = field(default_factory=lambda: [0, 0])
     draws: int = 0
     rematch_votes: dict[int, bool] = field(default_factory=dict)
+    forfeit_now: bool = False             # skip the reconnect grace (turn timeout, LEAVE, or grace expired)
+    reprompt: bool = False                # active player's MOVE was refused with GAME_PAUSED: prompt again on resume
 
     # --- queries ---
 
@@ -67,6 +69,13 @@ class GameSession:
             return COLUMN_FULL
         return None
 
+    def dropped_slot(self, player_id: Optional[str]) -> Optional[int]:
+        """Index of a disconnected player with this player_id, or None. Live seats cannot be claimed."""
+        return next((i for i in sorted(self.dropped) if self.players[i].player_id == player_id), None)
+
+    def has_live_player(self, player_id: Optional[str]) -> bool:
+        return any(c.player_id == player_id for i, c in enumerate(self.players) if i not in self.dropped)
+
     def record_rematch_vote(self, conn: Connection, accept: bool) -> None:
         """Not an FSM action. Server calls this on REMATCH, then lets _next_event decide."""
         self.rematch_votes[self.index_of(conn)] = accept
@@ -84,6 +93,7 @@ class GameSession:
             "record_outcome": self.record_outcome,
             "record_forfeit": self.record_forfeit,
             "reset_for_rematch": self.reset_for_rematch,
+            "resume_player": self.resume_player,
         }
 
     # --- helpers ---
@@ -98,13 +108,13 @@ class GameSession:
 
     # --- FSM actions ---
 
-    def send_welcome_and_state(self, **data) -> None:
-        """Queue WELCOME (with color, player number, and who moves first) to each player,
-        then YOUR_TURN to the first, so both clients can show turn status immediately."""
+    def _send_setup(self, msg_type: str, prompt: bool = True, **extra) -> None:
+        """Queue WELCOME or STATE_RESUME (color, player number, who moves next, board, scores) to
+        each player, then YOUR_TURN to the active one, so both clients can show turn status."""
         for i, conn in enumerate(self.players):
             opponent = self.players[1 - i].player_id
             self._send(conn, build(
-                WELCOME,
+                msg_type,
                 color=self.colors[i],
                 player_num=i + 1,
                 opponent=opponent,
@@ -112,12 +122,41 @@ class GameSession:
                 board=self.board,
                 guide=GUIDE,
                 scores=self.scores(),
+                **extra,
             ))
-        self._send(self.current(), build(YOUR_TURN))
+        if prompt:
+            self._send(self.current(), build(YOUR_TURN))
+
+    def send_welcome_and_state(self, **data) -> None:
+        self._send_setup(WELCOME)
 
     def mark_player_gone(self, conn: Connection = None, **data) -> None:
-        if conn is not None and conn in self.players:
-            self.dropped.add(self.index_of(conn))
+        """Mark a seat as disconnected. Board, scores and turn stay in the session for a reconnect.
+
+        Unless the forfeit is immediate, tell the other player the game is paused.
+        """
+        if conn is None or conn not in self.players:
+            return
+        idx = self.index_of(conn)
+        self.dropped.add(idx)
+        other = 1 - idx
+        if other not in self.dropped and not self.forfeit_now:
+            grace = getattr(self.server, "grace", 0)
+            self._send(self.players[other], build(
+                STATE, board=self.board, next=self.current().player_id, scores=self.scores(),
+                paused=True,
+                notice=f"{conn.player_id} disconnected. Game paused, waiting up to {grace:g}s for them to reconnect...",
+            ))
+
+    def resume_player(self, conn: Connection = None, slot: int = None, **data) -> None:
+        """FSM action for PLAYER_RECONNECTED: bind the new socket to the dropped seat and resync both clients."""
+        self.players[slot] = conn
+        self.dropped.discard(slot)
+        # The returning player always needs a prompt on their turn. The player who stayed still has their
+        # original prompt open, unless their MOVE was refused while paused; a second YOUR_TURN would prompt twice.
+        prompt = self.turn == slot or self.reprompt
+        self.reprompt = False
+        self._send_setup(STATE_RESUME, prompt=prompt, rejoined=conn.player_id)
 
     def record_pending_move(self, conn: Connection = None, col: int = None, **data) -> None:
         self.pending_conn = conn

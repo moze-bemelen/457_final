@@ -11,12 +11,13 @@ TESTS = [
     "test_unit_framing_protocol.py",
     "test_fsm_simulation.py",
     "test_integration_sockets.py",
+    "test_impairment_reconnect.py",
 ]
 
 failed = []
 for name in TESTS:
     print(f"\n===== {name} =====", flush=True)
-    rc = subprocess.call([sys.executable, os.path.join(HERE, name)], timeout=120)
+    rc = subprocess.call([sys.executable, os.path.join(HERE, name)], timeout=240)
     if rc != 0:
         failed.append(name)
 

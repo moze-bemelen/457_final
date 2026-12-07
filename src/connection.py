@@ -1,4 +1,5 @@
 import socket
+import time
 from typing import Optional
 
 from framing import FrameDecoder, encode_message
@@ -18,6 +19,8 @@ class Connection:
         self.player_id: Optional[str] = None
         self.closed = False
         self.close_after_flush = False   # set when CLOSE is queued; server closes once outbuf drains
+        self.last_seen = time.monotonic()  # last time any bytes arrived (liveness / heartbeat)
+        self.last_ping = self.last_seen    # last time the server queued a PING
 
     def fileno(self) -> int:
         return self.sock.fileno()
@@ -35,6 +38,7 @@ class Connection:
             return []
         if not data:
             return None
+        self.last_seen = time.monotonic()
         return self.decoder.feed(data)
 
     def queue(self, msg: dict) -> None:

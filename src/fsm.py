@@ -36,6 +36,7 @@ class Event(enum.Enum):
     PLAYER_DROPPED = auto() #server identifies a unexpected client disconnect
     FORFEIT_DECIDED = auto() #server handles client disconnect by declaring player forfiet and loss
     BOTH_DROPPED = auto() #server  reclaims all resources and returns back to initial state to attempt matchmaking again
+    PLAYER_RECONNECTED = auto() #dropped player sent CONNECT with the same player_id inside the grace window
 
 class StateTransitionException(Exception):
     pass
@@ -107,6 +108,13 @@ TRANSITIONS: Dict[Tuple[State, Event], Tuple[State, Optional[str]]] = {
         (State.MATCHMAKING, "close_and_discard_session"),
 
     # Disconnect handling
+    #CLIENT_DISCONNECT is a resting state: the game is paused for the reconnect grace window.
+    #It is left by PLAYER_RECONNECTED (resume), FORFEIT_DECIDED (grace expired, LEAVE, or turn timeout)
+    #or BOTH_DROPPED.
+    (State.CLIENT_DISCONNECT, Event.PLAYER_RECONNECTED):
+        (State.PLAYER_TURN, "resume_player"),
+    (State.CLIENT_DISCONNECT, Event.PLAYER_DROPPED):
+        (State.CLIENT_DISCONNECT, "mark_player_gone"),
     (State.CLIENT_DISCONNECT, Event.FORFEIT_DECIDED):
         (State.GAME_RESULT, "record_forfeit"),
     (State.CLIENT_DISCONNECT, Event.BOTH_DROPPED):

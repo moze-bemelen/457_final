@@ -28,7 +28,9 @@ stateDiagram-v2
     state "Client disconnected" as CLIENT_DISCONNECTED
     GAMEPLAY --> CLIENT_DISCONNECTED : Client disconnects abruptly
     GAME_BEGIN --> CLIENT_DISCONNECTED : Client disconnects before matchmaking concluded
-    CLIENT_DISCONNECTED --> GAME_RESULT : Forfeit disconnected player and notify remaining player to gracefully exit
+    CLIENT_DISCONNECTED --> CLIENT_DISCONNECTED : Game paused, seat held for --grace seconds (heartbeat detects silent drops)
+    CLIENT_DISCONNECTED --> GAMEPLAY : Same player_id reconnects, STATE_RESUME to both clients
+    CLIENT_DISCONNECTED --> GAME_RESULT : Grace expired, LEAVE, or turn timeout - forfeit disconnected player and notify remaining player
     CLIENT_DISCONNECTED --> MATCHMAKING : Both clients disconnected. reclaim resources and reset
 
     MATCHMAKING --> [*] : Server closes for connections

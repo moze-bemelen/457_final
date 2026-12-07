@@ -9,16 +9,20 @@ from board import COLS, EMPTY
 from framing import FrameDecoder, FramingError, encode_message
 from protocol import (
     CONNECT, MOVE, REMATCH, WELCOME, YOUR_TURN, STATE, ERROR, RESULT, CLOSE,
-    WIN, DRAW, FORFEIT, build,
+    PING, PONG, LEAVE, STATE_RESUME, WIN, DRAW, FORFEIT, build,
 )
 
 RECV_SIZE = 4096
+# The server PINGs every 5 s; this much silence means the server (or the path to it) is gone.
+SERVER_SILENCE_TIMEOUT = 20.0
+_send_lock = threading.Lock()       # the reader thread (PONG) and the main thread (MOVE, ...) both send
 
 
 def reader(sock: socket.socket, inbox: queue.Queue) -> None:
     """Background thread: recv, decode, and push each message onto inbox.
 
-    Pushes None when the connection ends (EOF, reset, or bad framing) so the main thread can exit.
+    Pushes None when the connection ends (EOF, reset, silence timeout, or bad framing) so the main
+    thread can exit. PINGs are answered here, so liveness holds even while main is blocked in input().
     """
     decoder = FrameDecoder()
     try:
@@ -27,9 +31,14 @@ def reader(sock: socket.socket, inbox: queue.Queue) -> None:
             if not data:
                 break
             for msg in decoder.feed(data):
+                if msg.get("msg_type") == PING:
+                    send(sock, build(PONG))
+                    continue
                 inbox.put(msg)
     except FramingError as exc:
         print(f"\n[ERROR] Bad data from server: {exc}")
+    except TimeoutError:
+        print(f"\n[ERROR] No data from server for {SERVER_SILENCE_TIMEOUT:g}s, connection lost.")
     except OSError:
         pass
     finally:
@@ -37,7 +46,8 @@ def reader(sock: socket.socket, inbox: queue.Queue) -> None:
 
 
 def send(sock: socket.socket, msg: dict) -> None:
-    sock.sendall(encode_message(msg))
+    with _send_lock:
+        sock.sendall(encode_message(msg))
 
 
 # --- display helpers ---
@@ -147,6 +157,7 @@ def main(argv=None) -> None:
         print(f"[ERROR] Could not connect to {args.host}:{args.port} ({exc}).")
         sys.exit(1)
 
+    sock.settimeout(SERVER_SILENCE_TIMEOUT)   # recv raises TimeoutError if the server goes silent
     inbox: queue.Queue = queue.Queue()
     threading.Thread(target=reader, args=(sock, inbox), daemon=True).start()
     send(sock, build(CONNECT, player_id=args.name))
@@ -163,9 +174,12 @@ def main(argv=None) -> None:
                 break
             mtype = msg.get("msg_type")
 
-            if mtype == WELCOME:
+            if mtype in (WELCOME, STATE_RESUME):
                 view.on_welcome(msg)
-                print("\n************ GAME START ************")
+                if mtype == WELCOME:
+                    print("\n************ GAME START ************")
+                else:
+                    print(f"\n*********** GAME RESUMED ({msg.get('rejoined')} reconnected) ***********")
                 print(f"You are {view.label(args.name)}  vs  {view.label(msg.get('opponent'))}")
                 print(msg.get("guide", ""))
                 print(view.scores(msg.get("scores")))
@@ -177,10 +191,14 @@ def main(argv=None) -> None:
                 col = prompt_column()
                 if col is None:
                     print("Leaving the game (counts as a forfeit).")
+                    send(sock, build(LEAVE))
                     break
                 send(sock, build(MOVE, col=col))
 
             elif mtype == STATE:
+                if msg.get("notice"):
+                    print(f"\n[INFO] {msg['notice']}")
+                    continue
                 print(turn_banner(msg["board"]))
                 print(render_board(msg["board"]))
                 print(view.turn_status(msg.get("next")))
@@ -211,6 +229,10 @@ def main(argv=None) -> None:
                 break
     except KeyboardInterrupt:
         print("\nInterrupted, leaving the game.")
+        try:
+            send(sock, build(LEAVE))
+        except OSError:
+            pass
     except OSError as exc:
         print(f"[ERROR] Connection problem: {exc}")
     finally:

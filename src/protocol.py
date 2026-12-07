@@ -16,8 +16,12 @@ ERROR = "ERROR"
 RESULT = "RESULT"
 CLOSE = "CLOSE"
 REMATCH = "REMATCH"   # client -> server, payload {"accept": bool}, answer to "Play again?"
+PING = "PING"                  # server -> client liveness probe, sent every HEARTBEAT_INTERVAL
+PONG = "PONG"                  # client -> server reply to PING (any inbound traffic also proves liveness)
+LEAVE = "LEAVE"                # client -> server intentional quit: forfeit at once, no reconnect grace
+STATE_RESUME = "STATE_RESUME"  # server -> both clients after a dropped player reconnects (same fields as WELCOME)
 
-CLIENT_TYPES = {CONNECT, MOVE, REMATCH}
+CLIENT_TYPES = {CONNECT, MOVE, REMATCH, PONG, LEAVE}
 
 # Outcome values carried in RESULT messages
 WIN = "WIN"
@@ -32,6 +36,8 @@ BAD_PAYLOAD = "BAD_PAYLOAD"
 UNKNOWN_TYPE = "UNKNOWN_TYPE"
 UNEXPECTED_MESSAGE = "UNEXPECTED_MESSAGE"
 TIMED_OUT = "TURN_TIMEOUT"           # sent to a player who exceeded the turn time limit before forfeit
+GAME_PAUSED = "GAME_PAUSED"          # MOVE sent while the opponent is disconnected and the game is paused
+RECLAIM_PENDING = "RECLAIM_PENDING"  # CONNECT for a seat whose old socket is not yet declared dead; held until it is
 
 
 class ProtocolError(Exception):
@@ -49,7 +55,7 @@ def validate_incoming(msg: dict) -> dict:
     Returns the message if valid (for MOVE, a copy with col lifted to the top level when the
     client used the blueprint form {"payload": {"col": n}}). Raises ProtocolError otherwise.
     For MOVE, col must be an int in 0..6 (bool is rejected explicitly).
-    For REMATCH, accept must be a bool.
+    For REMATCH, accept must be a bool. PONG and LEAVE carry no fields.
     """
     if not isinstance(msg, dict) or DECODE_ERROR_KEY in msg:
         detail = msg.get(DECODE_ERROR_KEY, "") if isinstance(msg, dict) else ""
@@ -79,6 +85,9 @@ def validate_incoming(msg: dict) -> dict:
         if not 0 <= col < BOARD_COLS:
             raise ProtocolError(COLUMN_RANGE, f"col must be 0..{BOARD_COLS - 1}")
         return {**msg, "col": col}
+
+    if msg_type in (PONG, LEAVE):
+        return msg
 
     # REMATCH
     if not isinstance(msg.get("accept"), bool):

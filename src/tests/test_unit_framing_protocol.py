@@ -1,4 +1,5 @@
-"""Unit tests for framing.py and protocol.py: round-trip, split/coalesced frames, oversize length, every validation error code.
+"""Unit tests for framing.py and protocol.py: round-trip, split/coalesced frames, oversize length, every validation error code,
+heartbeat/reconnect message types (PING/PONG/LEAVE/STATE_RESUME).
 
 Run: python3 src/tests/test_unit_framing_protocol.py
 """
@@ -29,4 +30,7 @@ assert code({"msg_type":"MOVE","col":True})==BAD_PAYLOAD and code({"msg_type":"M
 assert code({"msg_type":"MOVE","col":7})==COLUMN_RANGE and code({"msg_type":"MOVE","col":-1})==COLUMN_RANGE
 assert validate_incoming({"msg_type":"MOVE","payload":{"row":0,"col":2}})["col"]==2
 assert code({"msg_type":"REMATCH","accept":1})==BAD_PAYLOAD and code({"msg_type":"REMATCH","accept":False}) is None
+# heartbeat / reconnect messages: PONG and LEAVE are client messages with no fields; PING and STATE_RESUME are server-only
+assert code({"msg_type":"PONG"}) is None and code({"msg_type":"LEAVE"}) is None
+assert code({"msg_type":"PING"})==UNKNOWN_TYPE and code({"msg_type":"STATE_RESUME"})==UNKNOWN_TYPE
 print("protocol OK")
